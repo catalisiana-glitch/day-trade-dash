@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#07090d" />
+    <title>Day Trade Dash — Warrior Momentum Scanner</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo-mark">DTD</div>
+        <div>
+          <div class="brand-title">DAY TRADE DASH</div>
+          <div class="brand-sub">Warrior-style momentum scanner · live US tape</div>
+        </div>
+      </div>
+      <div class="status-cluster">
+        <span id="connBadge" class="badge badge-wait">Connecting</span>
+        <span id="sessionBadge" class="badge badge-session">Session</span>
+        <span id="clockEt" class="clock">ET --:--:--</span>
+        <span id="clockUk" class="clock">UK --:--:--</span>
+        <span id="updatedAt" class="muted">Waiting for first scan</span>
+      </div>
+      <div class="actions">
+        <label class="poll-label">
+          Poll
+          <select id="pollSelect">
+            <option value="5000">5s</option>
+            <option value="10000" selected>10s</option>
+            <option value="15000">15s</option>
+            <option value="30000">30s</option>
+          </select>
+        </label>
+        <button id="muteBtn" class="btn" type="button">Unmute</button>
+        <button id="scanBtn" class="btn btn-primary" type="button">Scan Now</button>
+        <button id="settingsBtn" class="btn" type="button">Settings</button>
+      </div>
+    </header>
+
+    <section class="filters" id="filterBar">
+      <label>Price
+        <span class="range-pair">
+          <input id="priceMin" type="number" min="0" step="0.5" value="2" />
+          <span>–</span>
+          <input id="priceMax" type="number" min="0" step="0.5" value="20" />
+        </span>
+      </label>
+      <button class="chip" data-preset="1-25" type="button">$1–$25</button>
+      <button class="chip active" data-preset="2-20" type="button">$2–$20</button>
+      <label>Min % <input id="minGain" type="number" step="1" value="4" /></label>
+      <label>Min RelVol <input id="minRvol" type="number" step="0.5" value="0" /></label>
+      <label>Max Float
+        <select id="maxFloat">
+          <option value="">Any</option>
+          <option value="50000000">&lt;50M</option>
+          <option value="20000000">&lt;20M</option>
+          <option value="10000000">&lt;10M</option>
+        </select>
+      </label>
+      <label class="toggle"><input id="newsOnly" type="checkbox" /> News only</label>
+      <label class="search-label">Ticker
+        <input id="searchBox" type="search" placeholder="Search" autocomplete="off" />
+      </label>
+    </section>
+
+    <nav class="tabs" id="tabs">
+      <button class="tab active" data-panel="hod" type="button">HOD Alerts</button>
+      <button class="tab" data-panel="gainers" type="button">Top Gainers</button>
+      <button class="tab" data-panel="running" type="button">Running Up</button>
+      <button class="tab" data-panel="watch" type="button">Watchlist</button>
+    </nav>
+
+    <main class="desk">
+      <section class="panel" data-panel="hod">
+        <header class="panel-head">
+          <div>
+            <h2>High-of-Day Momentum</h2>
+            <p>Live tape · up ≥ 5% · at/near HOD · volume or 5-min surge</p>
+          </div>
+          <span class="count" id="hodCount">0</span>
+        </header>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Symbol</th>
+                <th>Price</th>
+                <th>% Gain</th>
+                <th>5-Min</th>
+                <th class="hide-sm">Volume</th>
+                <th class="hide-sm">Rel Vol</th>
+                <th class="hide-sm">Float</th>
+                <th>Tag</th>
+              </tr>
+            </thead>
+            <tbody id="hodBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" data-panel="gainers">
+        <header class="panel-head">
+          <div>
+            <h2>Top Gappers · Ross 5-Pillar</h2>
+            <p>Leading gainers ranked by 5-Pillar score · dots = $2–$20, % up, RVOL, float, news</p>
+          </div>
+          <span class="count" id="gainCount">0</span>
+        </header>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th>Score</th>
+                <th>Price</th>
+                <th>Day %</th>
+                <th>Vol</th>
+                <th>Rel Vol</th>
+                <th class="hide-sm">Float</th>
+                <th class="col-news hide-sm">News</th>
+              </tr>
+            </thead>
+            <tbody id="gainBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" data-panel="running">
+        <header class="panel-head">
+          <div>
+            <h2>Running Up · 5-Min Momentum</h2>
+            <p>Strongest 5-minute % move with a live volume bid</p>
+          </div>
+          <span class="count" id="runCount">0</span>
+        </header>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th>Price</th>
+                <th>5-Min %</th>
+                <th>Day %</th>
+                <th>Rel Vol</th>
+                <th class="hide-sm">Volume</th>
+                <th class="hide-sm">Float</th>
+                <th class="hide-sm">HOD</th>
+                <th>Tag</th>
+              </tr>
+            </thead>
+            <tbody id="runBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" data-panel="watch">
+        <header class="panel-head">
+          <div>
+            <h2>Halts / Extreme · Watchlist</h2>
+            <p>+25% movers, volume spikes, possible halts, and starred tickers</p>
+          </div>
+          <span class="count" id="watchCount">0</span>
+        </header>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th></th>
+                <th>Symbol</th>
+                <th>Price</th>
+                <th>Day %</th>
+                <th class="hide-sm">5-Min</th>
+                <th>Rel Vol</th>
+                <th class="hide-md">Float</th>
+                <th>Flag</th>
+                <th class="col-news hide-sm">News</th>
+              </tr>
+            </thead>
+            <tbody id="watchBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <aside id="drawer" class="drawer" hidden>
+      <div class="drawer-backdrop" id="drawerBackdrop"></div>
+      <div class="drawer-panel">
+        <header class="drawer-head">
+          <div>
+            <div class="drawer-sym" id="drawerSym">—</div>
+            <div class="muted" id="drawerName"></div>
+          </div>
+          <div class="drawer-actions">
+            <button id="starBtn" class="btn" type="button">Star</button>
+            <button id="closeDrawer" class="btn" type="button">Close</button>
+          </div>
+        </header>
+        <div class="quote-grid" id="quoteGrid"></div>
+        <div class="chart-toolbar">
+          <button class="chip active" data-chart="1m" type="button">1m</button>
+          <button class="chip" data-chart="5m" type="button">5m</button>
+          <a id="tvLink" class="chip" href="#" target="_blank" rel="noopener">TradingView</a>
+          <a id="yhLink" class="chip" href="#" target="_blank" rel="noopener">Yahoo Finance</a>
+        </div>
+        <canvas id="chartCanvas" width="720" height="280"></canvas>
+        <div class="pillar-box" id="pillarBox"></div>
+        <div class="news-box">
+          <h3>Latest news</h3>
+          <ul id="newsList"></ul>
+        </div>
+      </div>
+    </aside>
+
+    <aside id="settings" class="drawer" hidden>
+      <div class="drawer-backdrop" id="settingsBackdrop"></div>
+      <div class="drawer-panel settings-panel">
+        <header class="drawer-head">
+          <div>
+            <div class="drawer-sym">Settings</div>
+            <div class="muted">Data sources and scan behavior</div>
+          </div>
+          <button id="closeSettings" class="btn" type="button">Close</button>
+        </header>
+        <div class="settings-body" id="settingsBody"></div>
+      </div>
+    </aside>
+
+    <div id="toast" class="toast" hidden></div>
+    <script src="/app.js"></script>
+  </body>
+</html>
