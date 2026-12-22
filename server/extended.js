@@ -166,3 +166,223 @@ export async function extendedGainers(session = "pre") {
   }
   return { rows: merged, notes, tvOk };
 }
+
+// ---------------------------------------------------------------------------
+// Full TradingView snapshot: lets the scanner run entirely from TradingView when
+// Yahoo Finance quote / screener endpoints reject the host (e.g. HTTP 401 on
+// cloud IPs such as Render).
+// ---------------------------------------------------------------------------
+
+export const TV_FULL_COLUMNS = [
+  "name", "description", "exchange", "type", "subtype",
+  "close", "change", "volume", "open", "high", "low",
+  "premarket_close", "premarket_change", "premarket_volume", "premarket_high", "premarket_low",
+  "postmarket_close", "postmarket_change", "postmarket_volume", "postmarket_high", "postmarket_low",
+  "float_shares_outstanding", "market_cap_basic",
+  "average_volume_30d_calc", "average_volume_10d_calc", "relative_volume_10d_calc",
+];
+
+const TV_EXCH_TO_YAHOO = { NASDAQ: "NMS", NYSE: "NYQ", AMEX: "ASE", "NYSE ARCA": "PCX", CBOE: "BTS" };
+const TV_EXCH_LABEL = { NASDAQ: "Nasdaq", NYSE: "NYSE", AMEX: "NYSE American" };
+
+function tvRowToObject(row) {
+  const d = row.d || [];
+  const o = {};
+  TV_FULL_COLUMNS.forEach((c, i) => (o[c] = d[i]));
+  const sym = String(o.name || "").toUpperCase();
+  if (!sym || /[^A-Z0-9.\-]/.test(sym)) return null;
+  if (o.type && String(o.type) !== "stock") return null;
+  if (o.subtype && !["common", "adr"].includes(String(o.subtype))) return null;
+  const name = String(o.description || sym);
+  const up = name.toUpperCase();
+  if (/\bETF\b|\bETN\b/.test(up)) return null;
+  const exch = String(o.exchange || "").toUpperCase();
+  return {
+    symbol: sym.replace(/\./g, "-"),
+    tvSymbol: row.s,
+    name,
+    exchange: exch,
+    yahooExchange: TV_EXCH_TO_YAHOO[exch] || "NMS",
+    exchangeLabel: TV_EXCH_LABEL[exch] || exch || null,
+    close: n(o.close),
+    change: n(o.change),
+    volume: n(o.volume),
+    open: n(o.open),
+    high: n(o.high),
+    low: n(o.low),
+    preClose: n(o.premarket_close),
+    preChange: n(o.premarket_change),
+    preVolume: n(o.premarket_volume),
+    preHigh: n(o.premarket_high),
+    preLow: n(o.premarket_low),
+    postClose: n(o.postmarket_close),
+    postChange: n(o.postmarket_change),
+    postVolume: n(o.postmarket_volume),
+    postHigh: n(o.postmarket_high),
+    postLow: n(o.postmarket_low),
+    floatShares: n(o.float_shares_outstanding),
+    marketCap: n(o.market_cap_basic),
+    avgVolume30: n(o.average_volume_30d_calc),
+    avgVolume10: n(o.average_volume_10d_calc),
+    relVol10: n(o.relative_volume_10d_calc),
+    source: "TradingView",
+  };
+}
+
+async function tvQuery(body) {
+  const json = await postJson(TV_URL, {
+    options: { lang: "en" },
+    markets: ["america"],
+    symbols: { query: { types: [] }, tickers: [] },
+    columns: TV_FULL_COLUMNS,
+    ...body,
+  });
+  const out = new Map();
+  for (const row of json?.data || []) {
+    const o = tvRowToObject(row);
+    if (o && !out.has(o.symbol)) out.set(o.symbol, o);
+  }
+  return out;
+}
+
+const LISTED_TV = ["NYSE", "NASDAQ", "AMEX"];
+
+/**
+ * Discover movers from TradingView for a session.
+ * sessionId: "PRE" | "REGULAR" | "POST" | other (treated as regular).
+ * Returns Map(symbol -> full TV row).
+ */
+export async function tradingViewMovers(sessionId = "REGULAR") {
+  const base = [
+    { left: "type", operation: "equal", right: "stock" },
+    { left: "exchange", operation: "in_range", right: LISTED_TV },
+  ];
+  const queries = [];
+  if (sessionId === "PRE") {
+    queries.push({
+      filter: [...base, { left: "premarket_change", operation: "egreater", right: 3 }, { left: "premarket_close", operation: "in_range", right: [0.5, 30] }],
+      sort: { sortBy: "premarket_change", sortOrder: "desc" },
+      range: [0, 300],
+    });
+    queries.push({
+      filter: [...base, { left: "premarket_volume", operation: "egreater", right: 100_000 }, { left: "premarket_close", operation: "in_range", right: [0.5, 30] }],
+      sort: { sortBy: "premarket_volume", sortOrder: "desc" },
+      range: [0, 150],
+    });
+  } else if (sessionId === "POST") {
+    queries.push({
+      filter: [...base, { left: "postmarket_change", operation: "egreater", right: 3 }, { left: "postmarket_close", operation: "in_range", right: [0.5, 30] }],
+      sort: { sortBy: "postmarket_change", sortOrder: "desc" },
+      range: [0, 300],
+    });
+  } else {
+    queries.push({
+      filter: [...base, { left: "change", operation: "egreater", right: 3 }, { left: "close", operation: "in_range", right: [0.5, 30] }],
+      sort: { sortBy: "change", sortOrder: "desc" },
+      range: [0, 300],
+    });
+    queries.push({
+      filter: [...base, { left: "volume", operation: "egreater", right: 500_000 }, { left: "close", operation: "in_range", right: [0.5, 30] }, { left: "change", operation: "egreater", right: 0 }],
+      sort: { sortBy: "volume", sortOrder: "desc" },
+      range: [0, 150],
+    });
+  }
+  const results = await Promise.allSettled(queries.map(tvQuery));
+  const merged = new Map();
+  let ok = 0;
+  let lastErr = null;
+  for (const r of results) {
+    if (r.status === "fulfilled") {
+      ok += 1;
+      for (const [k, v] of r.value) if (!merged.has(k)) merged.set(k, v);
+    } else lastErr = r.reason;
+  }
+  if (!ok) throw lastErr || new Error("TradingView scan failed");
+  return merged;
+}
+
+/** Full TradingView rows for specific symbols (US listed only). */
+export async function tradingViewSymbols(symbols) {
+  const list = [...new Set((symbols || []).map((s) => String(s || "").toUpperCase()).filter(Boolean))];
+  const out = new Map();
+  for (let i = 0; i < list.length; i += 150) {
+    const chunk = list.slice(i, i + 150);
+    const variants = [...new Set(chunk.flatMap((s) => [s, s.replace(/-/g, ".")]))];
+    const rows = await tvQuery({
+      filter: [
+        { left: "name", operation: "in_range", right: variants },
+        { left: "exchange", operation: "in_range", right: LISTED_TV },
+      ],
+      range: [0, variants.length * 3 + 10],
+    });
+    for (const [k, v] of rows) out.set(k, v);
+  }
+  return out;
+}
+
+/**
+ * Convert a full TradingView row into a Yahoo-v7-quote-shaped object so the
+ * existing scanner logic (pickLiveQuote, filters, scoring) works unchanged.
+ * sessionId decides what TradingView's "close" means:
+ *  - PRE: close = previous regular close (premarket_change is measured from it)
+ *  - REGULAR / POST / CLOSED: close = latest regular-session price.
+ */
+export function tvToYahooQuote(tv, sessionId) {
+  if (!tv) return null;
+  const pre = sessionId === "PRE";
+  let prevClose = null;
+  if (pre) prevClose = tv.close;
+  else if (tv.close != null && tv.change != null && tv.change > -100) prevClose = tv.close / (1 + tv.change / 100);
+  const q = {
+    symbol: tv.symbol,
+    quoteType: "EQUITY",
+    exchange: tv.yahooExchange,
+    fullExchangeName: tv.exchangeLabel,
+    longName: tv.name,
+    shortName: tv.name,
+    regularMarketPrice: tv.close,
+    regularMarketChangePercent: tv.change,
+    regularMarketPreviousClose: prevClose,
+    regularMarketVolume: tv.volume,
+    regularMarketDayHigh: tv.high,
+    regularMarketDayLow: tv.low,
+    regularMarketOpen: tv.open,
+    preMarketPrice: tv.preClose,
+    preMarketChangePercent: tv.preChange,
+    preMarketVolume: tv.preVolume,
+    postMarketPrice: tv.postClose,
+    postMarketChangePercent: tv.postChange,
+    postMarketVolume: tv.postVolume,
+    averageDailyVolume10Day: tv.avgVolume10,
+    averageDailyVolume3Month: tv.avgVolume30,
+    marketCap: tv.marketCap,
+    marketState: sessionId,
+    __tv: tv,
+    __fromTradingView: true,
+  };
+  // Extended-hours high of day from TradingView, used by pickLiveQuote via __ext.
+  if (pre && tv.preClose != null) {
+    q.__ext = {
+      symbol: tv.symbol,
+      name: tv.name,
+      price: tv.preClose,
+      changePct: tv.preChange,
+      volume: tv.preVolume,
+      high: tv.preHigh,
+      floatShares: tv.floatShares,
+      source: "TradingView premarket",
+    };
+  } else if (sessionId === "POST" && tv.postClose != null) {
+    q.__ext = {
+      symbol: tv.symbol,
+      name: tv.name,
+      price: tv.postClose,
+      changePct: tv.postChange,
+      volume: tv.postVolume || tv.volume,
+      high: tv.postHigh != null ? Math.max(tv.postHigh, tv.high || 0) : tv.high,
+      floatShares: tv.floatShares,
+      source: "TradingView after-hours",
+    };
+  }
+  return q;
+}

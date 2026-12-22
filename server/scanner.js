@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { YahooClient, LISTED, num } from "./yahoo.js";
 import { marketSession, formatTs } from "./session.js";
-import { extendedGainers } from "./extended.js";
+import { extendedGainers, tradingViewMovers, tradingViewSymbols, tvToYahooQuote } from "./extended.js";
 import { YahooStreamer } from "./ystream.js";
 import { savedFiveOfFive } from "./saved-5of5.js";
 
@@ -182,6 +182,10 @@ async function mapPool(items, limit, fn) {
   return out;
 }
 
+// When Yahoo starts refusing this host (HTTP 401/403/429 on cloud IPs), stop calling it
+// for a while so every scan is not slowed down by doomed requests + crumb retries.
+const YAHOO_COOLDOWN_MS = 5 * 60_000;
+
 export class Scanner {
   constructor() {
     this.yahoo = new YahooClient();
@@ -215,6 +219,90 @@ export class Scanner {
     this.lastTickSnapshotEmit = 0;
     this.streamer = null;
     this.tickAlerts = 0;
+    this.yahooDownUntil = 0;
+    this.yahooDownReason = null;
+    this.yahooFundDownUntil = 0;
+    this.tvCache = new Map();
+    this.barsCache = new Map();
+    this.chartDownUntil = 0;
+  }
+
+  /** 5-minute move + session high from Yahoo 1m chart (no crumb needed). Never throws. */
+  async getBars5m(symbol) {
+    const hit = this.barsCache.get(symbol);
+    if (hit && Date.now() - hit.at < 45_000) return hit.value;
+    try {
+      const chart = await this.yahoo.chart(symbol, "1m", "1d");
+      const bars = (chart?.bars || []).filter((b) => b.c != null);
+      let value = null;
+      if (bars.length) {
+        const last = bars[bars.length - 1];
+        // close ~5 minutes earlier
+        let ref = null;
+        for (let i = bars.length - 1; i >= 0; i--) {
+          if (bars[i].t <= last.t - 5 * 60) { ref = bars[i]; break; }
+        }
+        const move5 = ref && ref.c > 0 ? ((last.c - ref.c) / ref.c) * 100 : null;
+        const highs = bars.map((b) => b.h).filter((x) => x != null);
+        value = { move5, high: highs.length ? Math.max(...highs) : null };
+      }
+      this.barsCache.set(symbol, { at: Date.now(), value });
+      if (this.barsCache.size > 1000) this.barsCache.clear();
+      return value;
+    } catch {
+      // Back off chart lookups for a few minutes if Yahoo refuses them too.
+      this.chartFailStreak = (this.chartFailStreak || 0) + 1;
+      if (this.chartFailStreak >= 5) {
+        this.chartDownUntil = Date.now() + YAHOO_COOLDOWN_MS;
+        this.chartFailStreak = 0;
+      }
+      return false;
+    }
+  }
+
+  yahooAvailable() {
+    return Date.now() >= this.yahooDownUntil;
+  }
+
+  noteYahooFailure(err, scope = "quotes") {
+    const msg = String(err?.message || err || "");
+    const hard = /HTTP (401|403|429)|crumb unavailable|non-JSON \((401|403)\)/.test(msg);
+    if (scope === "fundamentals") {
+      if (hard) this.yahooFundDownUntil = Date.now() + YAHOO_COOLDOWN_MS;
+      return;
+    }
+    // Only auth-gated endpoints (v7 quote, custom screener) pause Yahoo quote lookups.
+    if (hard && scope === "quotes") {
+      this.yahooDownUntil = Date.now() + YAHOO_COOLDOWN_MS;
+      this.yahooDownReason = msg.slice(0, 160);
+    }
+  }
+
+  /** TradingView full rows for symbols, cached briefly. Never throws. */
+  async tvRowsFor(symbols, maxAgeMs = 8_000) {
+    const out = new Map();
+    const need = [];
+    for (const sym of symbols) {
+      const hit = this.tvCache.get(sym);
+      if (hit && Date.now() - hit.at < maxAgeMs) out.set(sym, hit.value);
+      else need.push(sym);
+    }
+    if (need.length) {
+      try {
+        const got = await tradingViewSymbols(need);
+        for (const [sym, v] of got) {
+          this.tvCache.set(sym, { at: Date.now(), value: v });
+          out.set(sym, v);
+        }
+      } catch (err) {
+        console.error("TradingView symbol lookup failed:", err?.message || err);
+      }
+    }
+    if (this.tvCache.size > 3000) {
+      const cutoff = Date.now() - 10 * 60_000;
+      for (const [k, v] of this.tvCache) if (v.at < cutoff) this.tvCache.delete(k);
+    }
+    return out;
   }
 
   onUpdate(fn) {
@@ -249,8 +337,9 @@ export class Scanner {
 
   sourceStatus() {
     return {
-      primary: "Yahoo Finance",
-      yahoo: true,
+      primary: this.yahooAvailable() ? "Yahoo Finance" : "TradingView",
+      yahoo: this.yahooAvailable(),
+      yahooNote: this.yahooAvailable() ? null : `Yahoo Finance unavailable from this host (${this.yahooDownReason}); using TradingView live scanner`,
       alpacaConfigured: Boolean(process.env.ALPACA_API_KEY && process.env.ALPACA_SECRET_KEY),
       polygonConfigured: Boolean(process.env.POLYGON_API_KEY),
       stream: this.streamer ? this.streamer.status() : null,
@@ -338,11 +427,13 @@ export class Scanner {
   async getFloat(symbol) {
     const hit = this.cached(this.floatCache, symbol, 6 * 60 * 60_000);
     if (hit !== undefined) return hit;
+    if (Date.now() < this.yahooFundDownUntil) return this.floatCache.get(symbol)?.value || null;
     try {
       const info = await this.yahoo.fundamentals(symbol);
       this.floatCache.set(symbol, { at: Date.now(), value: info });
       return info;
-    } catch {
+    } catch (err) {
+      this.noteYahooFailure(err, "fundamentals");
       const stale = this.floatCache.get(symbol)?.value || null;
       return stale;
     }
@@ -389,23 +480,53 @@ export class Scanner {
     const sources = [];
     const extSymbols = new Set();
     const mode = this.extendedMode(session);
+    let yahooFound = 0;
+    if (!this.yahooAvailable()) {
+      sources.push(`Yahoo Finance paused (${this.yahooDownReason}); TradingView live scanner is primary`);
+    } else {
     try {
       const custom = await this.yahoo.customGainers({ priceMin: 1, priceMax: 25, minChange: 4, minVolume: 50_000 });
       for (const q of custom) pool.set(q.symbol, q);
+      yahooFound += custom.length;
       sources.push("Yahoo Finance custom screener (US listed, $1–$25, +4% or more)");
     } catch (err) {
+      this.noteYahooFailure(err);
       sources.push(`Yahoo custom screener unavailable (${err.message})`);
     }
     for (const name of ["day_gainers", "small_cap_gainers", "most_actives"]) {
+      if (!this.yahooAvailable()) break;
       try {
         const quotes = await this.yahoo.predefined(name, 250);
         for (const q of quotes) {
           if (!pool.has(q.symbol)) pool.set(q.symbol, q);
         }
+        yahooFound += quotes.length;
         sources.push(`Yahoo Finance ${name}`);
       } catch (err) {
         sources.push(`Yahoo ${name} unavailable (${err.message})`);
       }
+    }
+    }
+    // TradingView discovery for every session (premarket, regular, after-hours).
+    // Always merged in, and the only discovery source when Yahoo refuses this host.
+    const tvSymbols = new Set();
+    try {
+      const tv = await tradingViewMovers(session.id);
+      for (const [sym, info] of tv) {
+        tvSymbols.add(sym);
+        this.tvCache.set(sym, { at: Date.now(), value: info });
+        if (!pool.has(sym)) {
+          const q = tvToYahooQuote(info, session.id);
+          q.__tvOnly = true;
+          pool.set(sym, q);
+        } else {
+          pool.get(sym).__tv = info;
+        }
+      }
+      const label = session.id === "PRE" ? "premarket" : session.id === "POST" ? "after-hours" : "regular-session";
+      sources.push(`TradingView ${label} scanner (${tv.size})`);
+    } catch (err) {
+      sources.push("TradingView scanner unavailable (" + (err?.message || err) + ")");
     }
     if (mode) {
       try {
@@ -424,7 +545,7 @@ export class Scanner {
       const hit = this.extCache.get(sym);
       if (mode && hit && hit.mode === mode && Date.now() - hit.at < 180_000) q.__ext = hit;
     }
-    return { pool, sources, extSymbols, mode };
+    return { pool, sources, extSymbols, mode, tvSymbols };
   }
 
   scoreRow(row, session) {
@@ -559,10 +680,11 @@ export class Scanner {
     const session = marketSession();
     const nowMs = Date.now();
     try {
-      const { pool, sources, extSymbols, mode } = await this.collectUniverse(session);
+      const { pool, sources, extSymbols, mode, tvSymbols } = await this.collectUniverse(session);
+      const discoveredByTv = tvSymbols || new Set();
       const prelim = [];
       for (const q of pool.values()) {
-        if (extSymbols.has(q.symbol)) {
+        if (extSymbols.has(q.symbol) || q.__tvOnly) {
           if (!prelim.includes(q.symbol)) prelim.push(q.symbol);
           continue;
         }
@@ -578,22 +700,65 @@ export class Scanner {
         prelim.push(q.symbol);
       }
 
-      const quoteRows = prelim.length ? await this.yahoo.quotes(prelim) : [];
-      const quoteMap = new Map(quoteRows.map((q) => [q.symbol, q]));
-      const symbols = quoteRows.filter(isEquityCandidate).map((q) => q.symbol);
-      for (const sym of extSymbols) {
-        if (!quoteMap.has(sym) && this.extCache.has(sym) && mode) {
-          const hit = this.extCache.get(sym);
-          quoteMap.set(sym, { symbol: sym, quoteType: "EQUITY", exchange: "NMS", longName: hit.name, __ext: hit });
-          symbols.push(sym);
+      // Yahoo v7 quotes (needs crumb auth). A 401/any failure must never abort the scan:
+      // anything Yahoo does not return is filled from TradingView below.
+      let quoteRows = [];
+      let yahooQuotesOk = false;
+      if (prelim.length && this.yahooAvailable()) {
+        try {
+          quoteRows = await this.yahoo.quotes(prelim);
+          yahooQuotesOk = true;
+        } catch (err) {
+          this.noteYahooFailure(err);
+          sources.push("Yahoo quotes unavailable (" + err.message + "); using TradingView live data");
         }
       }
+      const quoteMap = new Map(quoteRows.map((q) => [q.symbol, q]));
+      const symbols = quoteRows.filter(isEquityCandidate).map((q) => q.symbol);
+
+      // TradingView fallback / supplement for every prelim symbol Yahoo did not return.
+      const missing = prelim.filter((sym) => !quoteMap.has(sym));
+      let tvFilled = 0;
+      if (missing.length) {
+        const tvRows = await this.tvRowsFor(missing);
+        for (const sym of missing) {
+          const tv = tvRows.get(sym);
+          if (tv) {
+            const q = tvToYahooQuote(tv, session.id);
+            const poolExt = pool.get(sym)?.__ext;
+            if (poolExt && !q.__ext) q.__ext = poolExt;
+            quoteMap.set(sym, q);
+            symbols.push(sym);
+            tvFilled += 1;
+            continue;
+          }
+          // Last resort: extended-hours discovery row (TradingView gappers / StockAnalysis).
+          if (this.extCache.has(sym) && mode) {
+            const hit = this.extCache.get(sym);
+            quoteMap.set(sym, { symbol: sym, quoteType: "EQUITY", exchange: "NMS", longName: hit.name, __ext: hit });
+            symbols.push(sym);
+          } else if (pool.get(sym)?.__tvOnly) {
+            quoteMap.set(sym, pool.get(sym));
+            symbols.push(sym);
+          }
+        }
+      }
+      // Even when Yahoo answered, attach TradingView data where useful (float backup).
+      for (const sym of symbols) {
+        const q = quoteMap.get(sym);
+        const tvHit = this.tvCache.get(sym);
+        if (q && tvHit && !q.__tv && Date.now() - tvHit.at < 60_000) q.__tv = tvHit.value;
+      }
+      if (tvFilled) sources.push("TradingView live quotes for " + tvFilled + " symbols");
+      const usingTradingView = !yahooQuotesOk || tvFilled > 0;
 
       let sparks = [];
-      try {
-        sparks = await this.yahoo.spark(symbols, "5m");
-      } catch (err) {
-        sources.push(`Yahoo 5m spark unavailable (${err.message})`);
+      if (symbols.length && this.yahooAvailable()) {
+        try {
+          sparks = await this.yahoo.spark(symbols, "5m");
+        } catch (err) {
+          sources.push(`Yahoo 5m spark unavailable (${err.message})`);
+        }
       }
       const sparkMap = new Map(sparks.map((s) => [s.symbol, s]));
 
@@ -605,7 +770,7 @@ export class Scanner {
         if (poolExt && !q.__ext) q.__ext = poolExt;
         const live = pickLiveQuote(q, session.id, mode);
         const price = live.price;
-        const prev = num(q.regularMarketPreviousClose);
+        let prev = num(q.regularMarketPreviousClose);
         const inExt = live.sessionPrice === "premarket" || live.sessionPrice === "after-hours";
         if (prev == null && live.changePct != null && price != null && live.changePct > -100) {
           prev = price / (1 + live.changePct / 100);
@@ -678,6 +843,14 @@ export class Scanner {
           tradingViewUrl: tradingViewUrl(sym, q.exchange),
         };
         if (row.floatShares == null && q.__ext?.floatShares) row.floatShares = Math.round(q.__ext.floatShares);
+        if (row.floatShares == null && q.__tv?.floatShares) row.floatShares = Math.round(q.__tv.floatShares);
+        if (row.floatShares != null) row.ultraLowFloat = row.floatShares < 10_000_000;
+        if (q.__fromTradingView) {
+          row.priceSource = live.sessionPrice === "premarket" ? "TradingView premarket" : live.sessionPrice === "after-hours" ? "TradingView after-hours" : "TradingView";
+          if (row.avgVolume == null && q.__tv?.avgVolume30) row.avgVolume = Math.round(q.__tv.avgVolume30);
+          if (row.marketCap == null && q.__tv?.marketCap) row.marketCap = q.__tv.marketCap;
+        }
+        row.tvDiscovered = discoveredByTv.has(sym);
         Object.assign(row, this.scoreRow(row, session));
         row.strategy = this.strategyTag(row);
         baseRows.push(row);
@@ -708,11 +881,26 @@ export class Scanner {
           seen.add(row.ticker);
         }
       }
+      // 5-minute move / intraday high from Yahoo spark. If spark is missing (blocked or
+      // skipped), fall back to Yahoo 1-minute chart bars (includes pre/post market).
+      const needBars = sparks.length === 0 && Date.now() >= this.chartDownUntil;
+      let chartFailures = 0;
       await mapPool(enrichList, 4, async (row) => {
-        const [fund, news] = await Promise.all([
+        const barsJob = needBars && row.move5mPct == null ? this.getBars5m(row.ticker) : Promise.resolve(null);
+        const [fund, news, bars] = await Promise.all([
           this.getFloat(row.ticker),
           this.getNews(row.ticker, row.name, nowMs),
+          barsJob,
         ]);
+        if (bars === false) chartFailures += 1;
+        if (bars && bars.move5 != null) {
+          row.move5mPct = rnd(bars.move5);
+          if (bars.high != null && row.price != null) {
+            const h = Math.max(row.dayHigh ?? 0, bars.high, row.price);
+            row.dayHigh = rnd(h);
+            row.fromHodPct = h ? rnd(((row.price - h) / h) * 100) : row.fromHodPct;
+          }
+        }
         if (fund) {
           if (fund.floatShares != null && fund.floatShares > 0) row.floatShares = Math.round(fund.floatShares);
           if (fund.marketCap != null) row.marketCap = fund.marketCap;
@@ -745,7 +933,11 @@ export class Scanner {
       this.scanCount += 1;
       const snap = this.publishSnapshot({
         session,
-        sources: sources.concat(["Yahoo Finance quotes, float, news headlines, 5-minute bars"]),
+        sources: sources.concat([
+          usingTradingView
+            ? "TradingView live scanner (price, change, volume, float, avg volume) + Yahoo news/5-minute bars when available"
+            : "Yahoo Finance quotes, float, news headlines, 5-minute bars",
+        ]),
         rows: baseRows,
         reason,
         elapsedMs: Date.now() - t0,
@@ -959,15 +1151,32 @@ export class Scanner {
     const sym = String(symbol || "").toUpperCase().replace(/[^A-Z0-9.\-]/g, "");
     if (!sym) throw new Error("Invalid symbol");
     const session = marketSession();
+    const safe = (pr) => Promise.resolve(pr).then((v) => v, () => null);
     const [quotes, chart1, chart5, fund, news] = await Promise.all([
-      this.yahoo.quotes([sym]),
-      this.yahoo.chart(sym, "1m", "1d"),
-      this.yahoo.chart(sym, "5m", "1d"),
-      this.getFloat(sym),
-      this.getNews(sym, null, Date.now()),
+      this.yahooAvailable() ? safe(this.yahoo.quotes([sym])) : Promise.resolve(null),
+      safe(this.yahoo.chart(sym, "1m", "1d")),
+      safe(this.yahoo.chart(sym, "5m", "1d")),
+      safe(this.getFloat(sym)),
+      safe(this.getNews(sym, null, Date.now())),
     ]);
-    const q = quotes[0];
-    if (!q) throw new Error(`No Yahoo quote for ${sym}`);
+    let q = quotes?.[0] || null;
+    let detailSource = "Yahoo Finance";
+    if (!q) {
+      // Yahoo quote unavailable (e.g. HTTP 401 from cloud hosts): build it from TradingView.
+      const tv = (await this.tvRowsFor([sym], 5_000)).get(sym);
+      if (tv) {
+        q = tvToYahooQuote(tv, session.id);
+        detailSource = "TradingView";
+      }
+    }
+    if (!q) {
+      const row = this.rowIndex.get(sym);
+      if (row) return { session, stock: { ...row }, source: row.priceSource || "TradingView" };
+      throw new Error("No quote for " + sym);
+    }
+    const newsSafe = news || { fresh: null, latest: null, headlines: [] };
+
+
     const live = pickLiveQuote(q, session.id);
     const price = live.price;
     const prev = num(q.regularMarketPreviousClose);
@@ -1010,13 +1219,13 @@ export class Scanner {
       avgVolume: avg != null ? Math.round(avg) : null,
       relVolRaw: rnd(rvolRaw),
       relVolPace: rnd(rvolPace),
-      floatShares: fund?.floatShares != null ? Math.round(fund.floatShares) : null,
+      floatShares: (fund?.floatShares ?? q.__tv?.floatShares) != null ? Math.round(fund?.floatShares ?? q.__tv.floatShares) : null,
       marketCap: num(q.marketCap) || fund?.marketCap || null,
-      ultraLowFloat: fund?.floatShares != null && fund.floatShares < 10_000_000,
+      ultraLowFloat: (fund?.floatShares ?? q.__tv?.floatShares) != null && (fund?.floatShares ?? q.__tv.floatShares) < 10_000_000,
       move5mPct: rnd(move5),
-      news: news.fresh,
-      latestNews: news.latest,
-      headlines: news.headlines,
+      news: newsSafe.fresh,
+      latestNews: newsSafe.latest,
+      headlines: newsSafe.headlines,
       quoteTime: live.quoteTime,
       quoteTimeUk: formatTs(live.quoteTime),
       quoteAgeSec: live.quoteTime ? Math.max(0, Math.round(Date.now() / 1000 - live.quoteTime)) : null,
@@ -1034,7 +1243,7 @@ export class Scanner {
     };
     Object.assign(row, this.scoreRow(row, session));
     row.strategy = this.strategyTag(row);
-    return { session, stock: row, source: "Yahoo Finance" };
+    return { session, stock: row, source: detailSource };
   }
 }
 
