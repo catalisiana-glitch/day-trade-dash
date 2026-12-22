@@ -1,12 +1,31 @@
 import express from "express";
 import compression from "compression";
 import path from "node:path";
+import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Scanner } from "./scanner.js";
 import { marketSession } from "./session.js";
 import { savedFiveOfFive } from "./saved-5of5.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Minimal .env loader (no extra packages). Existing environment variables win.
+function loadEnvFile(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return;
+  }
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+    if (!m || line.trim().startsWith("#")) continue;
+    let v = m[2].trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    if (process.env[m[1]] == null || process.env[m[1]] === "") process.env[m[1]] = v;
+  }
+}
+loadEnvFile(path.join(__dirname, "..", ".env"));
 const publicDir = path.join(__dirname, "..", "public");
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -54,6 +73,7 @@ app.get("/api/health", (_req, res) => {
     scanCount: scanner.scanCount,
     lastScanMs: scanner.lastScanMs,
     lastError: scanner.lastError,
+    finnhub: scanner.finnhubStatus(),
   });
 });
 
@@ -66,7 +86,7 @@ app.get("/api/snapshot", (_req, res) => {
     res.status(503).json({ error: "Scan warming up", status: scanner.status() });
     return;
   }
-  res.json(scanner.snapshot);
+  res.json({ ...scanner.snapshot, finnhub: scanner.finnhubStatus(), sourceStatus: scanner.sourceStatus() });
 });
 
 app.get("/api/stream", (req, res) => {

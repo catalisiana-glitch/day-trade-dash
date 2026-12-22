@@ -3,6 +3,7 @@ import { YahooClient, LISTED, num } from "./yahoo.js";
 import { marketSession, formatTs } from "./session.js";
 import { extendedGainers, tradingViewMovers, tradingViewSymbols, tvToYahooQuote } from "./extended.js";
 import { YahooStreamer } from "./ystream.js";
+import { FinnhubStreamer } from "./finnhub.js";
 import { savedFiveOfFive } from "./saved-5of5.js";
 
 const NEWS_HOURS = 48;
@@ -218,6 +219,8 @@ export class Scanner {
     this.tickFlushTimer = null;
     this.lastTickSnapshotEmit = 0;
     this.streamer = null;
+    this.finnhub = null;
+    this.finnhubVolBase = new Map();
     this.tickAlerts = 0;
     this.yahooDownUntil = 0;
     this.yahooDownReason = null;
@@ -343,6 +346,7 @@ export class Scanner {
       alpacaConfigured: Boolean(process.env.ALPACA_API_KEY && process.env.ALPACA_SECRET_KEY),
       polygonConfigured: Boolean(process.env.POLYGON_API_KEY),
       stream: this.streamer ? this.streamer.status() : null,
+      finnhub: this.finnhubStatus(),
       note: "Discovery: Yahoo Finance screeners every scan, plus TradingView / StockAnalysis premarket and after-hours gappers in extended sessions. Live prices: Yahoo Finance WebSocket stream.",
     };
   }
@@ -385,7 +389,64 @@ export class Scanner {
       onState: () => this.emit("status", this.status()),
     });
     this.streamer.start();
+    this.startFinnhub();
     this.tickFlushTimer = setInterval(() => this.flushTicks(), 300);
+  }
+
+  finnhubStatus() {
+    if (!this.finnhub) return { configured: Boolean(process.env.FINNHUB_API_KEY), connected: false, subscribedCount: 0, tickCount: 0, lastTickAt: null, lastError: null };
+    return this.finnhub.status();
+  }
+
+  startFinnhub() {
+    if (this.finnhub || !process.env.FINNHUB_API_KEY) return;
+    this.finnhub = new FinnhubStreamer({
+      apiKey: process.env.FINNHUB_API_KEY,
+      onTick: (tick) => {
+        try {
+          this.applyFinnhubTick(tick);
+        } catch (err) {
+          console.error("finnhub tick error:", err?.message || err);
+        }
+      },
+      onState: () => this.emit("status", this.status()),
+    });
+    this.finnhub.start();
+    console.log("Finnhub live trade stream enabled (max 50 symbols)");
+  }
+
+  // Priority for the 50 Finnhub slots: Top Gappers (rows are sorted by change %), then Running Up, then High of Day.
+  finnhubSymbols() {
+    const rows = this.rows || [];
+    const picked = [];
+    const seen = new Set();
+    const add = (sym) => {
+      if (!sym || picked.length >= 50) return;
+      const s = String(sym).toUpperCase();
+      if (seen.has(s) || !/^[A-Z][A-Z0-9.\-]{0,11}$/.test(s)) return;
+      seen.add(s);
+      picked.push(s);
+    };
+    for (const r of rows.slice(0, 30)) add(r.ticker);
+    for (const r of rows) if (r.views?.runningUp) add(r.ticker);
+    for (const r of rows) if (r.views?.hodMomentum) add(r.ticker);
+    for (const r of rows) add(r.ticker);
+    return picked;
+  }
+
+  applyFinnhubTick(tick) {
+    const row = this.rowIndex.get(tick.id);
+    // Finnhub trade size is per-trade volume: add it on top of the last scanned day volume.
+    if (row && tick.tradeVolume) {
+      let base = this.finnhubVolBase.get(tick.id);
+      if (!base || base.scanVolume !== row.volume || base.scanCount !== this.scanCount) {
+        base = { scanVolume: row.volume, scanCount: this.scanCount, added: 0 };
+      }
+      base.added += tick.tradeVolume;
+      this.finnhubVolBase.set(tick.id, base);
+      if (row.volume != null) tick.dayVolume = row.volume + tick.tradeVolume;
+    }
+    this.applyTick(tick);
   }
 
   streamSymbols() {
@@ -953,6 +1014,7 @@ export class Scanner {
         this.streamer.expectTicks = session.active;
         this.streamer.setSymbols(this.streamSymbols());
       }
+      if (this.finnhub) this.finnhub.setSymbols(this.finnhubSymbols());
       if (newAlerts.length) this.emit("alerts", newAlerts);
       return snap;
     } catch (err) {
@@ -1065,11 +1127,24 @@ export class Scanner {
     return alerts;
   }
 
+  liveStreamStatus() {
+    const y = this.streamer ? this.streamer.status() : null;
+    const f = this.finnhub ? this.finnhub.status() : null;
+    if (!f || !f.configured) return y;
+    const base = y || {};
+    return {
+      ...base,
+      connected: Boolean(base.connected || f.connected),
+      ticksLast10s: (base.connected ? base.ticksLast10s || 0 : 0) + (f.ticksLast10s || 0),
+      finnhub: { connected: f.connected, subscribedCount: f.subscribedCount, tickCount: f.tickCount },
+    };
+  }
+
   flushTicks() {
     if (!this.pendingTicks.size) return;
     const ticks = [...this.pendingTicks.values()];
     this.pendingTicks.clear();
-    this.emit("tick", { ts: Date.now(), ticks, stream: this.streamer ? this.streamer.status() : null });
+    this.emit("tick", { ts: Date.now(), ticks, stream: this.liveStreamStatus() });
     // Keep newly connected-later snapshots fresh without resending the whole snapshot often.
     if (this.snapshot && Array.isArray(this.snapshot.stocks)) {
       const bySym = new Map(ticks.map((t) => [t.ticker, t]));
